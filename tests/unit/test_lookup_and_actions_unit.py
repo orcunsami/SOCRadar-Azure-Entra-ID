@@ -208,6 +208,64 @@ class ActionAccountingTests(unittest.TestCase):
         self.assertEqual(sum("SecurityGroupId is empty" in str(c) for c in warn.call_args_list), 1)
 
 
+class UnansweredLookupTests(unittest.TestCase):
+
+    def _miss(self, status, **conf):
+        audit, written, _ = _run(_emp(), conf, lookup=Mock(return_value=(None, status)))
+        total = sum(audit[k] for k in ("found", "not_found", "domain_filtered", "no_address",
+                                       "lookup_disabled", "no_token", "lookup_failed", "errors"))
+        self.assertEqual(total, audit["total"])
+        return audit, written[0]["entra_status"]
+
+    def test_a_lookup_without_an_answer_is_not_a_miss_and_holds_the_window(self):
+        for status in (0, 401, 429, 500, 503):
+            audit, entra_status = self._miss(status)
+            self.assertEqual(entra_status, "lookup_failed", status)
+            self.assertEqual((audit["lookup_failed"], audit["not_found"]), (1, 0), status)
+            self.assertTrue(audit["held"], status)
+
+    def test_a_real_miss_stays_not_found(self):
+        for status in (400, 404):
+            audit, entra_status = self._miss(status, tenant_ids=["t1"])
+            self.assertEqual(entra_status, "not_found", status)
+            self.assertFalse(audit["held"], status)
+
+    def test_a_tenant_that_could_not_be_asked_is_not_a_miss(self):
+        audit, entra_status = self._miss(404, tenant_ids=["t1", "t2"])
+        self.assertEqual(entra_status, "lookup_failed")
+        self.assertTrue(audit["held"])
+
+
+class AlarmResolveTests(unittest.TestCase):
+
+    CONF = {"enable_resolve_alarm": True, "socradar_api_key": "k", "socradar_company_id": "1"}
+
+    def _resolve(self, conf, **patches):
+        emps = _emp()
+        emps[0]["alarm_id"] = 7
+        resolve = Mock(return_value=True)
+        audit, written, _ = _run(emps, dict(self.CONF, **conf),
+                                 socradar_api__resolve_alarm=resolve, **patches)
+        return resolve.call_count, audit, written[0]["actions_taken"]
+
+    def test_a_failed_action_leaves_the_alarm_open_without_holding_the_window(self):
+        calls, audit, taken = self._resolve({"enable_revoke_session": True},
+                                            entra__revoke_sessions=Mock(return_value=False))
+        self.assertEqual((calls, taken), (0, ["revoke_session_failed"]))
+        self.assertFalse(audit["held"])
+
+    def test_a_missing_permission_leaves_the_alarm_open(self):
+        result = {"permission_denied": True, "methods_deleted": 0, "methods_skipped": 0, "errors": []}
+        calls, _, taken = self._resolve({"enable_force_mfa_reregistration": True},
+                                        entra__force_mfa_reregistration=Mock(return_value=result))
+        self.assertEqual((calls, taken), (0, ["force_mfa_rereg_no_permission"]))
+
+    def test_successful_actions_resolve_the_alarm(self):
+        calls, _, taken = self._resolve({"enable_revoke_session": True},
+                                        entra__revoke_sessions=Mock(return_value=True))
+        self.assertEqual((calls, taken), (1, ["revoke_session", "resolve_alarm"]))
+
+
 class DefaultsTests(unittest.TestCase):
 
     def test_add_to_group_is_off_unless_asked_for(self):

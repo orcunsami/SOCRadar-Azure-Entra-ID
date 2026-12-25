@@ -121,7 +121,7 @@ register that provider if you want the smart-detection alert.
 - **11 independently togglable remediation actions** — see table below
 - **4 custom Log Analytics tables** via DCR-based Logs Ingestion (HTTP Data Collector deprecation already handled) + **4 Sentinel workbooks** with multi-tenant filter dropdowns
 - **Secretless authentication** — Workload Identity Federation (UAMI → Federated Credential → App Registration). No client secrets, no key rotation
-- **Operational resilience** — per-tenant 403 dropout, per-employee + per-source time budgets, pagination resume across function timeouts, App Insights tracing, per-record status enum (`found`, `not_found`, `lookup_permission_denied`, `skipped_domain_allowlist`, `compromised`, ...)
+- **Operational resilience** — per-tenant 403 dropout, per-employee + per-source time budgets, pagination resume across function timeouts, App Insights tracing, per-record status enum (`found`, `not_found`, `lookup_permission_denied`, `lookup_failed`, `skipped_domain_allowlist`, `compromised`, ...)
 
 ### Sources Monitored
 

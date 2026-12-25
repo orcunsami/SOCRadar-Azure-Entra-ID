@@ -83,6 +83,11 @@ def _any_action_enabled(conf: dict) -> bool:
     ))
 
 
+def _any_failed(taken: list) -> bool:
+    """Whether an attempted action did not go through for this finding."""
+    return any(t.endswith(("_failed", "_no_permission")) for t in taken)
+
+
 def _apply_once(ledger, source_name: str, window_id: str, email: str,
                 action_name: str, apply_fn, taken: list) -> bool:
     """Apply one remediation exactly once per (email, action, window).
@@ -389,6 +394,9 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
             lookup_status = None
             found_tenant = None
             seen_403_this_lookup = False
+            # A tenant with no token (or dropped after 403s) was not asked, so
+            # a 404 from the others does not mean "not found".
+            seen_error_this_lookup = len(tenant_headers_map) < len(cfg.resolve_tenants(conf))
             for tenant_id in list(tenant_headers_map.keys()):
                 headers = tenant_headers_map[tenant_id]
                 u, status = entra.lookup_user(email, headers)
@@ -410,6 +418,10 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
                 else:
                     # Non-403 miss (e.g. 404 not_found): tenant is healthy.
                     tenant_403_counts[tenant_id] = 0
+                    # Anything but a real answer (401, 429, 5xx, no response)
+                    # means this directory was not checked.
+                    if status not in (400, 404):
+                        seen_error_this_lookup = True
                 lookup_status = status  # last seen status
 
             # Fully exhausted lookup map (all tenants 403'd out mid-loop)
@@ -440,6 +452,11 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
                         source_name.upper(), email
                     )
                     emp["entra_status"] = "lookup_permission_denied"
+                elif seen_error_this_lookup:
+                    lookup_failed += 1
+                    logger.warning("[%s] %s → lookup did not get an answer. entra_status=lookup_failed",
+                                   source_name.upper(), email)
+                    emp["entra_status"] = "lookup_failed"
                 else:
                     not_found += 1
                     emp["entra_status"] = "not_found"
@@ -583,7 +600,7 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
 
             # Resolve SOCRadar alarm if user found in Entra ID
             alarm_id = emp.get("alarm_id")
-            if conf.get("enable_resolve_alarm") and alarm_id:
+            if conf.get("enable_resolve_alarm") and alarm_id and not _any_failed(taken):
                 if _apply_once(ledger, source_name, window_id, email, "resolve_alarm",
                                lambda: socradar_api.resolve_alarm(
                                    api_key=conf["socradar_api_key"],

@@ -227,6 +227,8 @@ following errors are specific to that mode.
 
 ### "Users in tenant X are always reported as not_found"
 
+A tenant that gave no token, or did not answer, shows as `lookup_failed` instead.
+
 The admin in tenant X has not consented the multi-tenant App Registration.
 Send them:
 
