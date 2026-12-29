@@ -281,7 +281,10 @@ SOCRadar_EntraID_Audit_CL
 
 For matched users and the actions taken (`*_skipped_duplicate` means a re-read
 window found the action already applied; `skipped_capped` means the per-run
-action ceiling was reached and the account gets its turn on the re-read):
+action ceiling was reached and the account gets its turn on the re-read;
+`force_mfa_rereg_partial_failed` means only some MFA methods were deleted — finish
+the reset by hand). One SOCRadar alarm can carry many findings and is left open if any
+of them failed, was capped or could not be checked:
 
 ```kql
 union SOCRadar_Botnet_CL, SOCRadar_PII_CL, SOCRadar_VIP_CL

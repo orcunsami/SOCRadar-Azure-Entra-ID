@@ -84,8 +84,21 @@ def _any_action_enabled(conf: dict) -> bool:
 
 
 def _any_failed(taken: list) -> bool:
-    """Whether an attempted action did not go through for this finding."""
-    return any(t.endswith(("_failed", "_no_permission")) for t in taken)
+    """Whether an enabled action did not go through for this finding."""
+    return any(t.endswith(("_failed", "_no_permission", "_no_group_configured")) for t in taken)
+
+
+def _alarms_left_open(employees: list, records: list) -> set:
+    """Alarm ids that still have an unhandled finding. One SOCRadar alarm carries
+    many findings, so a success on one of them must not close it over the rest."""
+    done = {id(r) for r in records}
+    return {
+        e.get("alarm_id") for e in employees
+        if id(e) not in done          # raised, or cut off by the time budget
+        or e.get("entra_status") in ("lookup_failed", "lookup_permission_denied")
+        or e.get("actions_taken") == ["skipped_capped"]
+        or _any_failed(e.get("actions_taken", []))
+    }
 
 
 def _apply_once(ledger, source_name: str, window_id: str, email: str,
@@ -303,6 +316,8 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
     capped = False
     warned_no_group = False
     records = []
+    # alarm_id -> [(email, actions_taken)]; resolved after every finding is seen.
+    pending_alarms = {}
     # Per-tenant 403 counter: if a tenant returns 403 three times in a row,
     # drop it from the lookup map (admin consent missing — no point retrying).
     # Healthy tenants in the same map continue to function.
@@ -478,7 +493,7 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
             # remainder their turn next run, and the ledger keeps the ones
             # already acted on from being repeated. Checked before ROPC so a
             # capped run also stops probing sign-ins.
-            if actions >= max_actions:
+            if actions + len(pending_alarms) >= max_actions:
                 if not capped:
                     logger.warning(
                         "[%s] Action ceiling (%d) reached — further matches are recorded without actions.",
@@ -538,6 +553,9 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
                     warned_no_group = True
                 taken.append("add_to_group_no_group_configured")
 
+            if conf["enable_remove_from_group"] and not conf["security_group_id"]:
+                taken.append("remove_from_group_no_group_configured")
+
             if conf["enable_remove_from_group"] and conf["security_group_id"]:
                 if _apply_once(ledger, source_name, window_id, email, "remove_from_group",
                                lambda: entra.remove_from_group(user_id, conf["security_group_id"], graph_headers), taken):
@@ -565,10 +583,20 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
 
             if conf["enable_force_mfa_reregistration"]:
                 if ledger.already_applied(source_name, email, "force_mfa_rereg", window_id):
-                    taken.append("force_mfa_rereg_skipped_duplicate")
+                    # A half-done reset is not repeated, and stays reported as one.
+                    partial = ledger.already_applied(source_name, email, "force_mfa_rereg_partial", window_id)
+                    taken.append("force_mfa_rereg_partial_failed" if partial
+                                 else "force_mfa_rereg_skipped_duplicate")
                 else:
                     mfa_result = entra.force_mfa_reregistration(user_id, graph_headers)
-                    if mfa_result["permission_denied"]:
+                    if mfa_result["methods_deleted"] > 0 and (
+                            mfa_result["permission_denied"] or mfa_result.get("errors")):
+                        logger.warning("[%s] force_mfa_rereg only partly done for user %s — finish it by hand",
+                                       source_name.upper(), user_id[:8])
+                        taken.append("force_mfa_rereg_partial_failed")
+                        ledger.record(source_name, email, "force_mfa_rereg", window_id)
+                        ledger.record(source_name, email, "force_mfa_rereg_partial", window_id)
+                    elif mfa_result["permission_denied"]:
                         logger.warning(
                             "[%s] force_mfa_rereg skipped — UserAuthenticationMethod.ReadWrite.All not granted",
                             source_name.upper()
@@ -598,18 +626,13 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
                                                             credential=credential), taken):
                     actions += 1
 
-            # Resolve SOCRadar alarm if user found in Entra ID
+            # Resolve SOCRadar alarm if user found in Entra ID (queued, see below)
             alarm_id = emp.get("alarm_id")
             if conf.get("enable_resolve_alarm") and alarm_id and not _any_failed(taken):
-                if _apply_once(ledger, source_name, window_id, email, "resolve_alarm",
-                               lambda: socradar_api.resolve_alarm(
-                                   api_key=conf["socradar_api_key"],
-                                   company_id=conf["socradar_company_id"],
-                                   alarm_id=alarm_id,
-                                   comment=f"User {email} found in Entra ID — auto-resolved by SOCRadar Entra ID Integration",
-                                   base_url=conf.get("socradar_base_url", "https://platform.socradar.com")
-                               ), taken):
-                    actions += 1
+                if ledger.already_applied(source_name, email, f"resolve_alarm:{alarm_id}", window_id):
+                    taken.append("resolve_alarm_skipped_duplicate")
+                else:
+                    pending_alarms.setdefault(alarm_id, []).append((email, taken))
 
             emp["actions_taken"] = taken
             emp.pop("_checkpoint_update", None)  # internal key — must not reach LAW
@@ -618,6 +641,31 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
         except Exception as e:
             logger.error("[%s] Error processing %s: %s", source_name.upper(), emp.get("email", "?"), e)
             errors += 1
+
+    left_open = _alarms_left_open(employees, records)
+    for alarm_id, findings in pending_alarms.items():
+        if alarm_id in left_open:
+            continue
+        if time.time() - function_start_time > TIME_BUDGET_SECONDS:
+            truncated = True
+            break
+        email = findings[0][0]
+        try:
+            ok = socradar_api.resolve_alarm(
+                api_key=conf["socradar_api_key"],
+                company_id=conf["socradar_company_id"],
+                alarm_id=alarm_id,
+                comment=f"User {email} found in Entra ID — auto-resolved by SOCRadar Entra ID Integration",
+                base_url=conf.get("socradar_base_url", "https://platform.socradar.com")
+            )
+        except Exception as e:
+            logger.error("[%s] resolve_alarm %s raised: %s", source_name.upper(), alarm_id, e)
+            ok = False
+        actions += 1
+        for email, taken in findings:
+            taken.append("resolve_alarm" if ok else "resolve_alarm_failed")
+            if ok:
+                ledger.record(source_name, email, f"resolve_alarm:{alarm_id}", window_id)
 
     if fetch_failed:
         logger.error("[%s] SOCRadar fetch did not finish — counted as an error, checkpoint will hold",

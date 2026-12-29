@@ -240,11 +240,11 @@ class AlarmResolveTests(unittest.TestCase):
 
     CONF = {"enable_resolve_alarm": True, "socradar_api_key": "k", "socradar_company_id": "1"}
 
-    def _resolve(self, conf, **patches):
+    def _resolve(self, conf, ledger=None, **patches):
         emps = _emp()
         emps[0]["alarm_id"] = 7
         resolve = Mock(return_value=True)
-        audit, written, _ = _run(emps, dict(self.CONF, **conf),
+        audit, written, _ = _run(emps, dict(self.CONF, **conf), ledger=ledger,
                                  socradar_api__resolve_alarm=resolve, **patches)
         return resolve.call_count, audit, written[0]["actions_taken"]
 
@@ -264,6 +264,105 @@ class AlarmResolveTests(unittest.TestCase):
         calls, _, taken = self._resolve({"enable_revoke_session": True},
                                         entra__revoke_sessions=Mock(return_value=True))
         self.assertEqual((calls, taken), (1, ["revoke_session", "resolve_alarm"]))
+
+
+    def test_a_missing_group_leaves_the_alarm_open(self):
+        for toggle, label in (("enable_add_to_group", "add_to_group_no_group_configured"),
+                              ("enable_remove_from_group", "remove_from_group_no_group_configured")):
+            calls, _, taken = self._resolve({toggle: True})
+            self.assertEqual((calls, taken), (0, [label]), toggle)
+
+    def test_nothing_to_delete_for_mfa_still_resolves(self):
+        result = {"permission_denied": False, "methods_deleted": 0, "methods_skipped": 1, "errors": []}
+        calls, _, taken = self._resolve({"enable_force_mfa_reregistration": True},
+                                        entra__force_mfa_reregistration=Mock(return_value=result))
+        self.assertEqual((calls, taken), (1, ["force_mfa_rereg_no_methods", "resolve_alarm"]))
+
+    def test_a_partial_mfa_reset_leaves_the_alarm_open_and_is_never_repeated(self):
+        for denied in (False, True):
+            result = {"permission_denied": denied, "methods_deleted": 1, "methods_skipped": 1,
+                      "errors": ["delete phoneMethods: HTTP 500"]}
+            mfa = Mock(return_value=result)
+            led = action_ledger.InMemoryActionLedger()
+            for _ in range(2):
+                calls, audit, taken = self._resolve({"enable_force_mfa_reregistration": True},
+                                                    ledger=led, entra__force_mfa_reregistration=mfa)
+                self.assertEqual((calls, taken), (0, ["force_mfa_rereg_partial_failed"]), denied)
+            self.assertEqual(mfa.call_count, 1, denied)
+
+    def test_the_alarm_is_resolved_on_the_reread_where_the_failed_action_succeeds(self):
+        led = action_ledger.InMemoryActionLedger()
+        conf = {"enable_revoke_session": True, "enable_disable_account": True}
+        revoke = Mock(return_value=True)
+        calls, _, taken = self._resolve(conf, ledger=led, entra__revoke_sessions=revoke,
+                                        entra__disable_account=Mock(return_value=False))
+        self.assertEqual((calls, taken), (0, ["revoke_session", "disable_account_failed"]))
+        calls, _, taken = self._resolve(conf, ledger=led, entra__revoke_sessions=revoke,
+                                        entra__disable_account=Mock(return_value=True))
+        self.assertEqual((calls, taken),
+                         (1, ["revoke_session_skipped_duplicate", "disable_account", "resolve_alarm"]))
+        calls, _, taken = self._resolve(conf, ledger=led)
+        self.assertEqual(calls, 0)
+        self.assertIn("resolve_alarm_skipped_duplicate", taken)
+
+
+class SharedAlarmTests(unittest.TestCase):
+    """One SOCRadar alarm carries many findings: it closes only when none of them is left over."""
+
+    def _shared(self, emails, conf=None, **patches):
+        emps = [{"email": e, "alarm_id": 7} for e in emails]
+        emps[-1]["_checkpoint_update"] = {"last_start_date": "2026-08-13"}
+        resolve = patches.pop("resolve", None) or Mock(return_value=True)
+        audit, written, _ = _run(emps, dict(AlarmResolveTests.CONF, **(conf or {})),
+                                 socradar_api__resolve_alarm=resolve, **patches)
+        return resolve.call_count, audit, [w["actions_taken"] for w in written]
+
+    def test_a_sibling_whose_action_failed_keeps_the_alarm_open(self):
+        for order in ([True, False], [False, True]):
+            calls, _, taken = self._shared(["a@x.com", "b@x.com"], {"enable_revoke_session": True},
+                                           entra__revoke_sessions=Mock(side_effect=order))
+            self.assertEqual(calls, 0, order)
+            self.assertNotIn("resolve_alarm", sum(taken, []))
+
+    def test_a_sibling_nobody_could_check_keeps_the_alarm_open(self):
+        for status in (403, 503):
+            lookup = Mock(side_effect=[({"id": "u1"}, 200), (None, status)])
+            self.assertEqual(self._shared(["a@x.com", "b@x.com"], lookup=lookup)[0], 0, status)
+
+    def test_a_sibling_that_raised_keeps_the_alarm_open(self):
+        lookup = Mock(side_effect=[({"id": "u1"}, 200), ValueError("boom")])
+        self.assertEqual(self._shared(["a@x.com", "b@x.com"], lookup=lookup)[0], 0)
+
+    def test_a_capped_sibling_keeps_the_alarm_open(self):
+        calls, _, taken = self._shared(["a@x.com", "b@x.com"],
+                                       {"enable_revoke_session": True, "entra_max_actions_per_run": 1},
+                                       entra__revoke_sessions=Mock(return_value=True))
+        self.assertEqual((calls, taken[1]), (0, ["skipped_capped"]))
+
+    def test_one_alarm_is_resolved_once_and_takes_one_slot_of_the_ceiling(self):
+        calls, audit, taken = self._shared(["a@x.com", "b@x.com", "c@x.com"],
+                                           {"entra_max_actions_per_run": 2})
+        self.assertEqual((calls, audit["actions"], audit["capped"]), (1, 1, False))
+        self.assertEqual(taken, [["resolve_alarm"]] * 3)
+
+    def test_the_ceiling_still_bounds_distinct_alarms(self):
+        emps = [{"email": f"u{i}@x.com", "alarm_id": i + 1} for i in range(4)]
+        resolve = Mock(return_value=True)
+        audit, _, _ = _run(emps, dict(AlarmResolveTests.CONF, entra_max_actions_per_run=2),
+                           socradar_api__resolve_alarm=resolve)
+        self.assertEqual((resolve.call_count, audit["capped"]), (2, True))
+
+    def test_a_second_alarm_of_the_same_person_is_not_a_duplicate(self):
+        led = action_ledger.InMemoryActionLedger()
+        resolve = Mock(return_value=True)
+        for alarm_id in (7, 8):
+            emps = [{"email": "a@x.com", "alarm_id": alarm_id}]
+            _run(emps, AlarmResolveTests.CONF, ledger=led, socradar_api__resolve_alarm=resolve)
+        self.assertEqual([c.kwargs["alarm_id"] for c in resolve.call_args_list], [7, 8])
+
+    def test_a_resolve_that_raises_still_writes_the_findings(self):
+        calls, _, taken = self._shared(["a@x.com"], resolve=Mock(side_effect=ValueError("boom")))
+        self.assertEqual(taken, [["resolve_alarm_failed"]])
 
 
 class DefaultsTests(unittest.TestCase):
