@@ -14,6 +14,7 @@ and in the code, one test per way it could quietly stop working.
 The template is read at test time (the compiled JSON, built from the bicep).
 """
 
+import hashlib
 import json
 import re
 import sys
@@ -293,7 +294,8 @@ class RuleContentTests(unittest.TestCase):
             self.assertIn("join kind=leftanti Alerted on $left.DedupKey == $right.AlertedKey", q)
             self.assertIn("union isfuzzy=true", q)      # a workspace with no SecurityAlert yet
             # the key carries the alarm, the account and the source, as text on both sides
-            self.assertIn('strcat(source, "|", tostring(alarm_id), "|", tolower(email))', q)
+            who = "VipId" if "VIP" in r["properties"]["displayName"] else "email"
+            self.assertIn('strcat(source, "|", tostring(alarm_id), "|", tolower(%s))' % who, q)
 
     def test_a_row_is_held_back_until_the_platform_can_see_the_previous_alert(self):
         for r in _alert_rules():
@@ -310,6 +312,141 @@ class RuleContentTests(unittest.TestCase):
             case = re.search(r"SentinelSeverity = case\((.*)\)", q).group(1)
             self.assertEqual(sorted(set(re.findall(r'"(High|Medium|Low)"', case))), ["High", "Low", "Medium"])
             self.assertIn('"CRITICAL", "HIGH"), "High"', case)   # sentinel.py maps Critical to High
+
+
+# ---- runs the rule's own query lines over sample rows ----
+# Not a KQL engine: only the operators these queries use. An unknown one fails the test.
+
+class _Parts(list):
+    def __getitem__(self, i):
+        return list.__getitem__(self, i) if i < len(self) else ""
+
+
+def _text(v):
+    return "" if v is None else str(v)
+
+
+_FUNCTIONS = {
+    "isnotempty": lambda v: _text(v) != "",
+    "coalesce": lambda *a: next((v for v in a if _text(v) != ""), ""),
+    "iff": lambda c, a, b: a if c else b,
+    "case": lambda *a: next((a[i + 1] for i in range(0, len(a) - 1, 2) if a[i]), a[-1]),
+    "strcat": lambda *a: "".join(map(_text, a)),
+    "tostring": _text,
+    "tolower": lambda v: _text(v).lower(),
+    "toupper": lambda v: _text(v).upper(),
+    "split": lambda v, sep: _Parts(_text(v).split(sep)),
+    "matches": lambda v, pattern: re.search(pattern, _text(v)) is not None,
+}
+
+
+def _kql(expr, row):
+    expr = re.sub(r'(\w+) matches regex @("[^"]*")', r"matches(\1, r\2)", expr)
+    return eval(expr, {"__builtins__": {}}, {**_FUNCTIONS, **row})
+
+
+def _assignments(text):
+    return [a.split(" = ", 1) for a in re.split(r", (?=\w+ = )", text)]
+
+
+def _run_rule(query, rows, alerted=()):
+    """What the rule would return for `rows` when `alerted` keys already have an alert."""
+    rows = [dict(r) for r in rows]
+    steps = re.split(r"\nSOCRadar_\w+_CL\n", query)[1].strip().splitlines()
+    for step in steps:
+        if step.startswith("//"):
+            continue
+        op, _, rest = step[len("| "):].partition(" ")
+        if op == "where" and rest.startswith("ingestion_time()"):
+            continue
+        elif op == "where":
+            rows = [r for r in rows if _kql(rest, r)]
+        elif op == "project":
+            rows = [{c: r[c] for c in rest.split(", ")} for r in rows]
+        elif op == "extend":
+            for r in rows:
+                for name, expr in _assignments(rest):
+                    r[name] = _kql(expr, r)
+        elif op == "join":
+            rows = [r for r in rows if r["DedupKey"] not in alerted]
+        elif op == "summarize" and rest == "arg_max(TimeGenerated, *) by DedupKey":
+            newest = {}
+            for r in sorted(rows, key=lambda r: r["TimeGenerated"]):
+                newest[r["DedupKey"]] = r
+            rows = list(newest.values())
+        elif op == "order":
+            rows.sort(key=lambda r: r["TimeGenerated"])
+        elif op == "take":
+            rows = rows[:int(rest)]
+        else:
+            raise AssertionError("step not supported by the test: " + step)
+    return rows
+
+
+def _rule(word):
+    (rule,) = [r for r in _alert_rules() if word in r["properties"]["displayName"]]
+    return rule["properties"]["query"]
+
+
+def _vip(email="", keyword="", vip_name="", alarm_id=7, at=1):
+    return {"TimeGenerated": at, "email": email, "keyword": keyword, "vip_name": vip_name,
+            "source": "vip", "alarm_id": alarm_id, "severity": "", "entra_status": "skipped_no_address",
+            "actions_taken": "[]"}
+
+
+def _account(row):
+    return row["AccountName"], row["UPNSuffix"], row["AccountDisplay"]
+
+
+class VipIdentityTests(unittest.TestCase):
+    """The VIP v2 response has no `email` field; the address arrives in `keyword`."""
+
+    def _one(self, **fields):
+        (row,) = _run_rule(_rule("VIP"), [_vip(**fields)])
+        return row
+
+    def test_an_address_in_keyword_raises_an_alert(self):
+        row = self._one(keyword="Jane@Example.com", vip_name="Jane Doe")
+        self.assertEqual(row["DedupKey"], "vip|7|jane@example.com")
+        self.assertEqual(_account(row), ("Jane", "Example.com", "Jane@Example.com"))
+
+    def test_email_wins_and_its_key_is_what_it_always_was(self):
+        row = self._one(email="A@Example.com", keyword="other@example.com", vip_name="Jane Doe")
+        self.assertEqual(row["DedupKey"], "vip|7|a@example.com")
+        self.assertEqual(_account(row), ("A", "Example.com", "A@Example.com"))
+        self.assertEqual(_run_rule(_rule("VIP"), [_vip(email="A@Example.com")], {"vip|7|a@example.com"}), [])
+
+    def test_the_vip_name_is_the_last_resort(self):
+        row = self._one(vip_name="Jane Doe")
+        self.assertEqual(row["DedupKey"], "vip|7|jane doe")
+        self.assertEqual(_account(row), ("Jane Doe", "", "Jane Doe"))
+
+    def test_a_value_that_is_not_an_address_is_kept_whole_and_gets_no_suffix(self):
+        for value in ("janedoe", "Jane Doe", "Jane @ Example", "a@b@example.com", "@janedoe", "jane@"):
+            self.assertEqual(_account(self._one(keyword=value)), (value, "", value), value)
+
+    def test_a_row_with_no_identity_at_all_still_raises_one_alert_per_alarm(self):
+        rows = _run_rule(_rule("VIP"), [_vip(), _vip(at=2), _vip(alarm_id=8)])
+        self.assertEqual(sorted(r["DedupKey"] for r in rows), ["vip|7|", "vip|8|"])
+        for r in rows:
+            self.assertEqual(_account(r), ("", "", "an unnamed VIP record"))
+
+    def test_different_vips_in_one_alarm_each_get_an_alert_once(self):
+        rows = [_vip(keyword="a@example.com"), _vip(keyword="b@example.com"), _vip(keyword="A@example.com", at=2),
+                _vip(vip_name="Jane Doe")]
+        keys = sorted(r["DedupKey"] for r in _run_rule(_rule("VIP"), rows))
+        self.assertEqual(keys, ["vip|7|a@example.com", "vip|7|b@example.com", "vip|7|jane doe"])
+        self.assertEqual(_run_rule(_rule("VIP"), rows, set(keys)), [])
+
+    def test_the_botnet_and_pii_rules_are_exactly_what_they_were(self):
+        pinned = {
+            "Botnet": "1c823344d6cfc1e010cdd8da0050ea079cc5b4c0163da2239b8a38b1ed8c0807",
+            "PII": "c8e7726ebef1264d97181754656b2a5c55e3c19cb7f3acb77798197376ac0415",
+        }
+        for word, digest in pinned.items():
+            (rule,) = [r for r in _items(_rules_template()["resources"])
+                       if word in r.get("properties", {}).get("displayName", "") and r["type"].endswith("/alertRules")]
+            self.assertEqual(hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest(), digest, word)
 
 
 class DirectPathTests(unittest.TestCase):

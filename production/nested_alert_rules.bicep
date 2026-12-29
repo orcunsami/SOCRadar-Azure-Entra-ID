@@ -178,7 +178,7 @@ resource vipRule 'Microsoft.OperationalInsights/workspaces/providers/alertRules@
   kind: 'Scheduled'
   properties: {
     displayName: 'SOCRadar Entra ID - Leaked credential (VIP protection)'
-    description: 'Raises one alert, and one incident, for every leaked employee credential in SOCRadar_VIP_CL. The Function App needs no Microsoft Sentinel role for this: the rule only reads the table.'
+    description: 'Raises one alert, and one incident, for every VIP finding in SOCRadar_VIP_CL, identified by its email address, else its keyword, else its VIP name. The Function App needs no Microsoft Sentinel role for this: the rule only reads the table.'
     severity: 'Medium'
     enabled: Enabled
     queryFrequency: 'PT1H'
@@ -211,13 +211,16 @@ let Alerted = union isfuzzy=true (datatable(ExtendedProperties:string)[]), Secur
 SOCRadar_VIP_CL
 | where ingestion_time() > ago(7d)
 | where ingestion_time() < ago(12m)
-| where isnotempty(email)
-| project TimeGenerated, email, source, alarm_id, severity, entra_status, actions_taken
-| extend DedupKey = strcat(source, "|", tostring(alarm_id), "|", tolower(email))
+// The VIP API sends no email field: the address, when there is one, is in keyword.
+| project TimeGenerated, email, keyword, vip_name, source, alarm_id, severity, entra_status, actions_taken
+| extend VipId = coalesce(email, keyword, vip_name)
+| extend DedupKey = strcat(source, "|", tostring(alarm_id), "|", tolower(VipId))
 | join kind=leftanti Alerted on $left.DedupKey == $right.AlertedKey
 | summarize arg_max(TimeGenerated, *) by DedupKey
-| extend AccountName = tostring(split(email, "@")[0]), UPNSuffix = tostring(split(email, "@")[1])
-| extend AccountDisplay = iff(isnotempty(UPNSuffix), strcat(AccountName, "@", UPNSuffix), AccountName)
+// Only a plain address is split; a name or a handle stays whole and gets no suffix.
+| extend IsAddress = VipId matches regex @"^[^@\s]+@[^@\s]+$"
+| extend AccountName = iff(IsAddress, tostring(split(VipId, "@")[0]), VipId), UPNSuffix = iff(IsAddress, tostring(split(VipId, "@")[1]), "")
+| extend AccountDisplay = iff(isnotempty(VipId), VipId, "an unnamed VIP record")
 | extend SourceName = toupper(source), AlarmIdText = tostring(alarm_id), EntraStatus = coalesce(entra_status, "unknown")
 | extend ActionsTaken = tostring(actions_taken), SocradarSeverity = toupper(severity)
 | extend SentinelSeverity = case(SocradarSeverity in ("CRITICAL", "HIGH"), "High", SocradarSeverity == "LOW", "Low", "Medium")

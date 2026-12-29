@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **VIP findings now raise incidents in `AlertBacked`.** The VIP API sends no `email` field, and the
+  rule dropped every such row. It now identifies a row by `email`, else `keyword`, else `vip_name`.
+  Entra ID lookup, actions and `Direct` incidents are still not applied to VIP findings.
+
 - **A deployment pointed at a workspace that does not exist no longer leaves a
   half install behind.** Measured on the previous template: `CreateWorkspace=false`
   with a misspelled `WorkspaceName` returned `Failed` and left **11 resources**

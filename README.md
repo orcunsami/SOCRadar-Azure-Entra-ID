@@ -151,7 +151,7 @@ When a leaked identity is found in Entra ID, any combination can run automatical
 
 Defaults are conservative — only **Revoke session** runs out of the box. Flip the rest on after trying them on a test user.
 
-Lookup is by `users/{address}`, so the leaked address has to match the user's UPN. An address that is only an alias (`mail` / `proxyAddresses`) is reported as `not_found`. VIP records name a person, not an address, so they usually end up as `skipped_no_address`.
+Lookup is by `users/{address}`, so the leaked address has to match the user's UPN. An address that is only an alias (`mail` / `proxyAddresses`) is reported as `not_found`. VIP records carry no `email` field, so they are `skipped_no_address`: no user lookup, no action and no `Direct` incident. `AlertBacked` still raises their incidents, reading the address from `keyword`.
 
 See [`production/README.md` → Capabilities](production/README.md#capabilities) for the full feature inventory including DCR schema, workbook tiles, lifecycle events, and operational guarantees.
 

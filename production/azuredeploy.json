@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.47.16.16243",
-      "templateHash": "4912308564127417136"
+      "templateHash": "14374453304996119794"
     },
     "title": "SOCRadar Entra ID Integration for Microsoft Sentinel",
     "description": "Pulls leaked employee credentials from SOCRadar (Botnet, PII Exposure, VIP Protection) and takes automated remediation actions in Microsoft Entra ID. Logs to Microsoft Sentinel custom tables.",
@@ -1894,7 +1894,7 @@
             "_generator": {
               "name": "bicep",
               "version": "0.47.16.16243",
-              "templateHash": "15381703839186517897"
+              "templateHash": "16632756953122364016"
             }
           },
           "parameters": {
@@ -2040,7 +2040,7 @@
               "kind": "Scheduled",
               "properties": {
                 "displayName": "SOCRadar Entra ID - Leaked credential (VIP protection)",
-                "description": "Raises one alert, and one incident, for every leaked employee credential in SOCRadar_VIP_CL. The Function App needs no Microsoft Sentinel role for this: the rule only reads the table.",
+                "description": "Raises one alert, and one incident, for every VIP finding in SOCRadar_VIP_CL, identified by its email address, else its keyword, else its VIP name. The Function App needs no Microsoft Sentinel role for this: the rule only reads the table.",
                 "severity": "Medium",
                 "enabled": "[parameters('Enabled')]",
                 "queryFrequency": "PT1H",
@@ -2064,7 +2064,7 @@
                   "[variables('accountMapping')]"
                 ],
                 "incidentConfiguration": "[variables('incidentConfiguration')]",
-                "query": "// One alert per leaked account and alarm. The platform runs a rule about 6 minutes behind the clock,\n// so a row is held back until it is 12 minutes old, which lets the previous run's alerts show up here\n// first. Keys that already have an alert are dropped, so a late run cannot alert twice and an incident\n// closed by an analyst is not followed by a second one. The look-back is the rule's queryPeriod (7 days):\n// the rule engine does not read SecurityAlert further back than that (measured). A period of two days or\n// more needs a run frequency of at least one hour. Custom Details is a second, still-encoded JSON\n// string with 1-element arrays. isfuzzy keeps the rule alive where SecurityAlert does not exist yet.\nlet Alerted = union isfuzzy=true (datatable(ExtendedProperties:string)[]), SecurityAlert\n| extend AlertedKey = tostring(parse_json(tostring(parse_json(tostring(ExtendedProperties))['Custom Details'])).DedupKey[0])\n| where isnotempty(AlertedKey)\n| distinct AlertedKey;\nSOCRadar_VIP_CL\n| where ingestion_time() > ago(7d)\n| where ingestion_time() < ago(12m)\n| where isnotempty(email)\n| project TimeGenerated, email, source, alarm_id, severity, entra_status, actions_taken\n| extend DedupKey = strcat(source, \"|\", tostring(alarm_id), \"|\", tolower(email))\n| join kind=leftanti Alerted on $left.DedupKey == $right.AlertedKey\n| summarize arg_max(TimeGenerated, *) by DedupKey\n| extend AccountName = tostring(split(email, \"@\")[0]), UPNSuffix = tostring(split(email, \"@\")[1])\n| extend AccountDisplay = iff(isnotempty(UPNSuffix), strcat(AccountName, \"@\", UPNSuffix), AccountName)\n| extend SourceName = toupper(source), AlarmIdText = tostring(alarm_id), EntraStatus = coalesce(entra_status, \"unknown\")\n| extend ActionsTaken = tostring(actions_taken), SocradarSeverity = toupper(severity)\n| extend SentinelSeverity = case(SocradarSeverity in (\"CRITICAL\", \"HIGH\"), \"High\", SocradarSeverity == \"LOW\", \"Low\", \"Medium\")\n| project TimeGenerated, DedupKey, AccountName, UPNSuffix, AccountDisplay, SourceName, AlarmIdText, EntraStatus, ActionsTaken, SocradarSeverity, SentinelSeverity\n| order by TimeGenerated asc\n| take 149\n"
+                "query": "// One alert per leaked account and alarm. The platform runs a rule about 6 minutes behind the clock,\n// so a row is held back until it is 12 minutes old, which lets the previous run's alerts show up here\n// first. Keys that already have an alert are dropped, so a late run cannot alert twice and an incident\n// closed by an analyst is not followed by a second one. The look-back is the rule's queryPeriod (7 days):\n// the rule engine does not read SecurityAlert further back than that (measured). A period of two days or\n// more needs a run frequency of at least one hour. Custom Details is a second, still-encoded JSON\n// string with 1-element arrays. isfuzzy keeps the rule alive where SecurityAlert does not exist yet.\nlet Alerted = union isfuzzy=true (datatable(ExtendedProperties:string)[]), SecurityAlert\n| extend AlertedKey = tostring(parse_json(tostring(parse_json(tostring(ExtendedProperties))['Custom Details'])).DedupKey[0])\n| where isnotempty(AlertedKey)\n| distinct AlertedKey;\nSOCRadar_VIP_CL\n| where ingestion_time() > ago(7d)\n| where ingestion_time() < ago(12m)\n// The VIP API sends no email field: the address, when there is one, is in keyword.\n| project TimeGenerated, email, keyword, vip_name, source, alarm_id, severity, entra_status, actions_taken\n| extend VipId = coalesce(email, keyword, vip_name)\n| extend DedupKey = strcat(source, \"|\", tostring(alarm_id), \"|\", tolower(VipId))\n| join kind=leftanti Alerted on $left.DedupKey == $right.AlertedKey\n| summarize arg_max(TimeGenerated, *) by DedupKey\n// Only a plain address is split; a name or a handle stays whole and gets no suffix.\n| extend IsAddress = VipId matches regex @\"^[^@\\s]+@[^@\\s]+$\"\n| extend AccountName = iff(IsAddress, tostring(split(VipId, \"@\")[0]), VipId), UPNSuffix = iff(IsAddress, tostring(split(VipId, \"@\")[1]), \"\")\n| extend AccountDisplay = iff(isnotempty(VipId), VipId, \"an unnamed VIP record\")\n| extend SourceName = toupper(source), AlarmIdText = tostring(alarm_id), EntraStatus = coalesce(entra_status, \"unknown\")\n| extend ActionsTaken = tostring(actions_taken), SocradarSeverity = toupper(severity)\n| extend SentinelSeverity = case(SocradarSeverity in (\"CRITICAL\", \"HIGH\"), \"High\", SocradarSeverity == \"LOW\", \"Low\", \"Medium\")\n| project TimeGenerated, DedupKey, AccountName, UPNSuffix, AccountDisplay, SourceName, AlarmIdText, EntraStatus, ActionsTaken, SocradarSeverity, SentinelSeverity\n| order by TimeGenerated asc\n| take 149\n"
               }
             },
             {

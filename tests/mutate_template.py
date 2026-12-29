@@ -145,6 +145,13 @@ MUTATIONS = [
      "queryFrequency: 'PT1H'", "queryFrequency: 'PT10M'", INCIDENTS),
     ("the rows are read over one day while the alerts are remembered for seven", RULES,
      "ingestion_time() > ago(7d)", "ingestion_time() > ago(1d)", INCIDENTS),
+    ("a VIP address in keyword is ignored", RULES,
+     "coalesce(email, keyword, vip_name)", "coalesce(email, vip_name)", INCIDENTS),
+    ("a VIP row that only has a name loses it", RULES,
+     "coalesce(email, keyword, vip_name)", "coalesce(email, keyword)", INCIDENTS),
+    ("the VIP dedup key changes shape, so old alerts are raised again", RULES,
+     'strcat(source, "|", tostring(alarm_id), "|", tolower(VipId))',
+     'strcat(source, "|", tolower(VipId), "|", tostring(alarm_id))', INCIDENTS),
 ]
 
 
