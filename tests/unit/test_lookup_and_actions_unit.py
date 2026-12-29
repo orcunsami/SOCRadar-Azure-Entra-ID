@@ -360,6 +360,14 @@ class SharedAlarmTests(unittest.TestCase):
             _run(emps, AlarmResolveTests.CONF, ledger=led, socradar_api__resolve_alarm=resolve)
         self.assertEqual([c.kwargs["alarm_id"] for c in resolve.call_args_list], [7, 8])
 
+    def test_a_failed_finding_takes_no_slot_of_the_ceiling(self):
+        emps = [{"email": "a@x.com", "alarm_id": 1}, {"email": "b@x.com", "alarm_id": 2}]
+        revoke, resolve = Mock(side_effect=[False, True]), Mock(return_value=True)
+        conf = dict(AlarmResolveTests.CONF, enable_revoke_session=True, entra_max_actions_per_run=2)
+        _run(emps, conf, entra__revoke_sessions=revoke, socradar_api__resolve_alarm=resolve)
+        self.assertEqual(revoke.call_count, 2)
+        self.assertEqual([c.kwargs["alarm_id"] for c in resolve.call_args_list], [2])
+
     def test_a_resolve_that_raises_still_writes_the_findings(self):
         calls, _, taken = self._shared(["a@x.com"], resolve=Mock(side_effect=ValueError("boom")))
         self.assertEqual(taken, [["resolve_alarm_failed"]])
