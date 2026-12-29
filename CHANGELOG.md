@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed, was capped or could not be checked. A missing `SecurityGroupId` and a partly
   completed MFA reset (`force_mfa_rereg_partial_failed`) count as failed.
 - Alarms are closed after all accounts, with what is left of the per-run action ceiling.
+  If one window needs more than 250 actions and alarm closes (5 runs of 50), alarms still
+  waiting when it is given up stay open and are not retried; with 250 or more actions on
+  accounts alone, none is closed. Close them in SOCRadar.
 - A tenant listed twice is asked once.
 - `entra_account_enabled` was always `true`: the lookup now asks Graph for `accountEnabled`.
 - **VIP findings now raise incidents in `AlertBacked`.** The VIP API sends no `email` field, and the

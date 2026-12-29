@@ -281,9 +281,9 @@ SOCRadar_EntraID_Audit_CL
 
 For matched users and the actions taken (`*_skipped_duplicate` means a re-read
 window found the action already applied; `skipped_capped` means the per-run
-action ceiling was reached and the account gets its turn on the re-read;
-SOCRadar alarms are closed with what the accounts leave of the ceiling, the rest on the re-read
-(an alarm still waiting when the window is given up stays open);
+action ceiling was reached and the account waits for a re-read of the same window, which is
+given up after 5 held runs; accounts not reached by then get no action;
+SOCRadar alarms are closed with what the accounts leave of the ceiling, the rest on the re-read;
 `force_mfa_rereg_partial_failed` means only some MFA methods were deleted — finish
 the reset by hand). One SOCRadar alarm can carry many findings and is left open if any
 of them failed, was capped or could not be checked:
@@ -295,6 +295,8 @@ union SOCRadar_Botnet_CL, SOCRadar_PII_CL, SOCRadar_VIP_CL
 | project TimeGenerated, source, email, actions_taken, entra_tenant_id
 | order by TimeGenerated desc
 ```
+
+With `EnableResolveAlarm=true`: if one window needs more than 250 actions and alarm closes (5 runs of 50), alarms still waiting when it is given up stay open and are not retried; with 250 or more actions on accounts alone, none is closed. Close them in SOCRadar.
 
 ## Notes
 
