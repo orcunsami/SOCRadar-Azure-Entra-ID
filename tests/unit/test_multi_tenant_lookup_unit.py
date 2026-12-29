@@ -81,6 +81,9 @@ class TestResolveTenants(unittest.TestCase):
         from utils import config
         self.cfg = config
 
+    def test_a_tenant_listed_twice_is_asked_once(self):
+        self.assertEqual(self.cfg.resolve_tenants({"tenant_ids": ["b", "a", "b"]}), ["b", "a"])
+
     def test_tenant_ids_precedence(self):
         conf = {"tenant_ids": ["a", "b"], "tenant_id": "legacy"}
         self.assertEqual(self.cfg.resolve_tenants(conf), ["a", "b"])

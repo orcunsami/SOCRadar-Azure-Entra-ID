@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A tenant listed twice is asked once.
+- `entra_account_enabled` was always `true`: the lookup now asks Graph for `accountEnabled`.
+
 - **VIP findings now raise incidents in `AlertBacked`.** The VIP API sends no `email` field, and the
   rule dropped every such row. It now identifies a row by `email`, else `keyword`, else `vip_name`.
   Entra ID lookup, actions and `Direct` incidents are still not applied to VIP findings.

@@ -169,7 +169,8 @@ def lookup_user(email: str, graph_headers: dict) -> tuple:
     if not is_safe_address(email):
         logger.warning("[ENTRA] lookup skipped — not a plain address")
         return None, 0
-    url = f"{GRAPH_BASE}/users/{quote(email, safe='@')}"
+    # accountEnabled is not among the properties Graph returns unless asked for.
+    url = f"{GRAPH_BASE}/users/{quote(email, safe='@')}?$select=id,accountEnabled"
     try:
         resp = _graph_request("GET", url, graph_headers, timeout=15)
         if resp.status_code == 200:

@@ -71,7 +71,7 @@ def resolve_tenants(conf: dict) -> list:
       3. []                           — Graph lookups disabled
     """
     if conf.get("tenant_ids"):
-        return list(conf["tenant_ids"])
+        return list(dict.fromkeys(conf["tenant_ids"]))
     if conf.get("tenant_id"):
         return [conf["tenant_id"]]
     return []

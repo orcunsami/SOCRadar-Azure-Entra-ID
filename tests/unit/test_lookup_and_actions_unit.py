@@ -54,7 +54,7 @@ class LookupAddressTests(unittest.TestCase):
         with patch("actions.entra_id._graph_request", return_value=_resp(200, {"id": "u"})) as req:
             entra_id.lookup_user("o'brien+x@y.com", HEADERS)
         url = req.call_args[0][1]
-        self.assertEqual(url, entra_id.GRAPH_BASE + "/users/o%27brien%2Bx@y.com")
+        self.assertEqual(url, entra_id.GRAPH_BASE + "/users/o%27brien%2Bx@y.com?$select=id,accountEnabled")
 
     def test_the_caller_skips_an_unsafe_address_without_a_lookup(self):
         emps = [{"email": "x@y.com/../../groups"}]
