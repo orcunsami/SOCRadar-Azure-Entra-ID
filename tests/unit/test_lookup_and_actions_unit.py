@@ -305,6 +305,14 @@ class AlarmResolveTests(unittest.TestCase):
         self.assertEqual(calls, 0)
         self.assertIn("resolve_alarm_skipped_duplicate", taken)
 
+    def test_a_failed_finding_never_carries_a_close_tag(self):
+        # the alarm was closed earlier in this window; an action switched on since then fails
+        led = action_ledger.InMemoryActionLedger()
+        self._resolve({}, ledger=led)
+        _, _, taken = self._resolve({"enable_revoke_session": True}, ledger=led,
+                                    entra__revoke_sessions=Mock(return_value=False))
+        self.assertEqual(taken, ["revoke_session_failed"])
+
 
 class SharedAlarmTests(unittest.TestCase):
     """One SOCRadar alarm carries many findings: it closes only when none of them is left over."""
