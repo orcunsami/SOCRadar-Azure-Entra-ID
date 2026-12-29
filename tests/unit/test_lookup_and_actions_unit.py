@@ -339,7 +339,7 @@ class SharedAlarmTests(unittest.TestCase):
                                        entra__revoke_sessions=Mock(return_value=True))
         self.assertEqual((calls, taken[1]), (0, ["skipped_capped"]))
 
-    def test_one_alarm_is_resolved_once_and_takes_one_slot_of_the_ceiling(self):
+    def test_one_alarm_is_resolved_once_and_costs_one_call(self):
         calls, audit, taken = self._shared(["a@x.com", "b@x.com", "c@x.com"],
                                            {"entra_max_actions_per_run": 2})
         self.assertEqual((calls, audit["actions"], audit["capped"]), (1, 1, False))
@@ -360,12 +360,17 @@ class SharedAlarmTests(unittest.TestCase):
             _run(emps, AlarmResolveTests.CONF, ledger=led, socradar_api__resolve_alarm=resolve)
         self.assertEqual([c.kwargs["alarm_id"] for c in resolve.call_args_list], [7, 8])
 
-    def test_a_failed_finding_takes_no_slot_of_the_ceiling(self):
+    def test_a_failed_finding_does_not_cost_another_account_its_turn(self):
         emps = [{"email": "a@x.com", "alarm_id": 1}, {"email": "b@x.com", "alarm_id": 2}]
-        revoke, resolve = Mock(side_effect=[False, True]), Mock(return_value=True)
+        revoke, resolve = Mock(side_effect=[False, True, False]), Mock(return_value=True)
         conf = dict(AlarmResolveTests.CONF, enable_revoke_session=True, entra_max_actions_per_run=2)
-        _run(emps, conf, entra__revoke_sessions=revoke, socradar_api__resolve_alarm=resolve)
-        self.assertEqual(revoke.call_count, 2)
+        led = action_ledger.InMemoryActionLedger()
+        audit, _, _ = _run(emps, conf, ledger=led, entra__revoke_sessions=revoke,
+                           socradar_api__resolve_alarm=resolve)
+        # Both accounts are acted on; the two calls used the ceiling up.
+        self.assertEqual((revoke.call_count, resolve.call_count, audit["held"]), (2, 0, True))
+        _run(emps, conf, ledger=led, entra__revoke_sessions=revoke, socradar_api__resolve_alarm=resolve)
+        self.assertEqual(revoke.call_count, 3)
         self.assertEqual([c.kwargs["alarm_id"] for c in resolve.call_args_list], [2])
 
     def test_a_resolve_that_raises_still_writes_the_findings(self):

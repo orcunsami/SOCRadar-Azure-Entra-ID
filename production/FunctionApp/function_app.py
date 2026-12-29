@@ -493,7 +493,7 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
             # remainder their turn next run, and the ledger keeps the ones
             # already acted on from being repeated. Checked before ROPC so a
             # capped run also stops probing sign-ins.
-            if actions + len(pending_alarms) >= max_actions:
+            if actions >= max_actions:
                 if not capped:
                     logger.warning(
                         "[%s] Action ceiling (%d) reached — further matches are recorded without actions.",
@@ -646,6 +646,12 @@ def _process_source(source_name: str, conf: dict, credential, tenant_headers_map
     for alarm_id, findings in pending_alarms.items():
         if alarm_id in left_open:
             continue
+        if actions >= max_actions:
+            # Closes only use what the accounts left over; the held window brings the rest back.
+            logger.warning("[%s] Action ceiling (%d) reached — some alarms are closed on the re-read.",
+                           source_name.upper(), max_actions)
+            capped = True
+            break
         if time.time() - function_start_time > TIME_BUDGET_SECONDS:
             truncated = True
             break

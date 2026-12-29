@@ -122,5 +122,93 @@ class ActionCapTests(unittest.TestCase):
         self.assertFalse(audit2["capped"], "the re-read finished under the ceiling")
 
 
+class HeldWindowConvergenceTests(unittest.TestCase):
+    """Consecutive runs over one window, with a ledger and checkpoint that survive them."""
+
+    def _window(self, emps, cap, action="revoke_sessions", resolve_ok=lambda alarm_id: True):
+        conf = ActionCapTests._conf(self, cap)
+        conf.update(enable_resolve_alarm=True, socradar_api_key="k", socradar_company_id="1")
+        if action == "create_incident":
+            conf.update(enable_revoke_session=False, enable_create_incident=True)
+        ledger = action_ledger.InMemoryActionLedger()
+        state = {"last_start_date": "2026-08-01"}
+        acted, closed, runs = [], [], []
+
+        def fetch(c, chk):
+            batch = [dict(e) for e in emps]
+            batch[-1]["_checkpoint_update"] = {"last_start_date": "2026-08-13"}
+            return batch
+
+        def act(*a, **k):
+            acted.append(a[0] if action == "revoke_sessions" else a[1])
+            return True
+
+        def resolve(**k):
+            ok = resolve_ok(k["alarm_id"])
+            if ok:
+                closed.append(k["alarm_id"])
+            return ok
+
+        target = (function_app.entra, "revoke_sessions") if action == "revoke_sessions" \
+            else (function_app.sent, "create_incident")
+        with patch.object(function_app.src_botnet, "fetch", side_effect=fetch), \
+             patch.object(function_app.law, "write_records", return_value=True) as write, \
+             patch.object(function_app.law, "write_lifecycle_event") as event, \
+             patch.object(function_app.cp, "load", side_effect=lambda *a: dict(state)), \
+             patch.object(function_app.cp, "save",
+                          side_effect=lambda a, c, s, d: (state.clear(), state.update(d))), \
+             patch.object(function_app.act_ledger, "build", return_value=ledger), \
+             patch.object(function_app.entra, "lookup_user",
+                          side_effect=lambda email, h: ({"id": email}, 200)), \
+             patch.object(function_app.socradar_api, "resolve_alarm", side_effect=resolve), \
+             patch.object(*target, side_effect=act):
+            while state["last_start_date"] == "2026-08-01" and len(runs) < 10:
+                before = len(acted) + len(closed)
+                audit = function_app._process_source(
+                    source_name="botnet", conf=conf, credential=None,
+                    tenant_headers_map={"t1": {"Authorization": "Bearer x"}},
+                    function_start_time=time.time())
+                runs.append(dict(audit, calls=len(acted) + len(closed) - before,
+                                 rows=write.call_args.args[2]))
+        return acted, closed, runs, event.called
+
+    @staticmethod
+    def _pairs(n):
+        """n alarms with two findings each, every first finding ahead of every second one."""
+        return [{"email": f"u{i}-{half}@x.com", "alarm_id": i + 1}
+                for half in (0, 1) for i in range(n)]
+
+    def test_half_done_alarms_take_no_slot_from_new_accounts(self):
+        for action in ("revoke_sessions", "create_incident"):
+            acted, closed, runs, abandoned = self._window(self._pairs(60), 50, action=action)
+            self.assertEqual((len(acted), len(set(acted))), (120, 120), action)
+            self.assertEqual(sorted(closed), list(range(1, 61)), action)
+            self.assertFalse(abandoned, action)
+            self.assertTrue(all(r["calls"] <= 50 for r in runs), action)
+
+    def test_an_alarm_left_for_lack_of_budget_holds_the_window_and_is_not_shown_closed(self):
+        acted, closed, runs, _ = self._window(self._pairs(1), 2)
+        first = runs[0]
+        self.assertEqual((first["capped"], first["held"]), (True, True))
+        self.assertEqual([r["actions_taken"] for r in first["rows"]], [["revoke_session"]] * 2)
+        self.assertEqual((len(acted), closed, len(runs)), (2, [1], 2))
+
+    def test_the_ceiling_boundaries(self):
+        emps = self._pairs(3)  # 6 accounts, 3 alarms
+        acted, closed, runs, _ = self._window(emps, 0)
+        self.assertEqual((acted, closed, len(runs), runs[0]["held"]), ([], [], 1, False))
+        acted, closed, runs, _ = self._window(self._pairs(1), 1)
+        self.assertEqual((len(acted), closed, [r["calls"] for r in runs]), (2, [1], [1, 1, 1]))
+        for cap in (5, 6, 7):
+            acted, closed, runs, abandoned = self._window(emps, cap)
+            self.assertEqual((len(acted), sorted(closed), abandoned), (6, [1, 2, 3], False), cap)
+            self.assertTrue(all(r["calls"] <= cap for r in runs), cap)
+
+    def test_one_alarm_that_cannot_be_closed_does_not_starve_the_others(self):
+        acted, closed, _, _ = self._window(self._pairs(6), 4, resolve_ok=lambda a: a != 1)
+        self.assertEqual((len(acted), sorted(set(closed))), (12, [2, 3, 4, 5, 6]))
+        self.assertEqual(len(closed), 5, "each alarm is closed once")
+
+
 if __name__ == "__main__":
     unittest.main()
